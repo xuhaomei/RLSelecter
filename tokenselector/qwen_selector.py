@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn.functional as F
 from torch.nn import CrossEntropyLoss
-from .utils import gumbel_top_k, bernoulli_sample, multinomial_sample
+from .utils import gumbel_top_k, bernoulli_sample, multinomial_sample, gumbel_top_k_strict
 
 from transformers.utils import (
     is_flash_attn_2_available
@@ -269,13 +269,14 @@ def qwen25vl_tokenselector_vision_tower_forward(self, hidden_states: torch.Tenso
         hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
             The final hidden states of the model.
         grid_thw (`torch.Tensor` of shape `(num_images_or_videos, 3)`):
-            The temporal, height and width of feature shape of each image in LLM.
+            The temporal, height and width of feature shape of each image/video.
 
     Returns:
-        `torch.Tensor`: hidden_states.
+        hidden_states_new, log_probs, selector_outputs
     """
     hidden_states = self.patch_embed(hidden_states)
     rotary_pos_emb = self.rot_pos_emb(grid_thw)
+
     window_index, cu_window_seqlens = self.get_window_index(grid_thw)
     cu_window_seqlens = torch.tensor(
         cu_window_seqlens,
@@ -285,21 +286,35 @@ def qwen25vl_tokenselector_vision_tower_forward(self, hidden_states: torch.Tenso
     cu_window_seqlens = torch.unique_consecutive(cu_window_seqlens)
 
     seq_len, _ = hidden_states.size()
-    hidden_states = hidden_states.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
+
+    hidden_states = hidden_states.reshape(
+        seq_len // self.spatial_merge_unit,
+        self.spatial_merge_unit,
+        -1,
+    )
     hidden_states = hidden_states[window_index, :, :]
     hidden_states = hidden_states.reshape(seq_len, -1)
-    rotary_pos_emb = rotary_pos_emb.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
+
+    rotary_pos_emb = rotary_pos_emb.reshape(
+        seq_len // self.spatial_merge_unit,
+        self.spatial_merge_unit,
+        -1,
+    )
     rotary_pos_emb = rotary_pos_emb[window_index, :, :]
     rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
+
     emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
     position_embeddings = (emb.cos(), emb.sin())
 
-    cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
+    # This cu_seqlens is used by the original Qwen2.5-VL vision blocks.
+    # For videos, it is frame-level because repeat_interleave expands each video
+    # into T frame segments. It should be used for vision attention, but not for
+    # splitting complete video items in the selector stage.
+    cu_seqlens = torch.repeat_interleave(
+        grid_thw[:, 1] * grid_thw[:, 2],
+        grid_thw[:, 0],
+    ).cumsum(
         dim=0,
-        # Select dtype based on the following factors:
-        #  - FA2 requires that cu_seqlens_q must have dtype int32
-        #  - torch.onnx.export requires that cu_seqlens_q must have same dtype as grid_thw
-        # See https://github.com/huggingface/transformers/pull/34852 for more information
         dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
     )
     cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
@@ -309,65 +324,181 @@ def qwen25vl_tokenselector_vision_tower_forward(self, hidden_states: torch.Tenso
             cu_seqlens_now = cu_seqlens
         else:
             cu_seqlens_now = cu_window_seqlens
+
         if self.gradient_checkpointing and self.training:
             hidden_states = self._gradient_checkpointing_func(
-                blk.__call__, hidden_states, cu_seqlens_now, None, position_embeddings
+                blk.__call__,
+                hidden_states,
+                cu_seqlens_now,
+                None,
+                position_embeddings,
             )
         else:
-            hidden_states = blk(hidden_states, cu_seqlens=cu_seqlens_now, position_embeddings=position_embeddings)
+            hidden_states = blk(
+                hidden_states,
+                cu_seqlens=cu_seqlens_now,
+                position_embeddings=position_embeddings,
+            )
 
     hidden_states = self.merger(hidden_states)
+
     reverse_indices = torch.argsort(window_index)
     hidden_states = hidden_states[reverse_indices, :]
 
-    # ---------------------------add start---------------------------------------------
+    # --------------------------- add start ---------------------------
+
     num_images_or_videos = grid_thw.size(0)
     hidden_states = hidden_states.unsqueeze(0)
     logits = self.token_selector(hidden_states)
+
+    # >>> FIX START: build item-level cu_seqlens for selector
+    # The original cu_seqlens above is frame-level for videos:
+    #   [frame_1, frame_2, ..., frame_T]
+    # However, keep_indices_list must be indexed within each complete media item:
+    #   [whole_image_or_whole_video]
+    # Therefore, selector slicing must use media_cu_seqlens instead of cu_seqlens.
+    media_token_lens = (
+        grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]
+    ) // self.spatial_merge_unit
+
+    media_cu_seqlens = F.pad(
+        media_token_lens.cumsum(dim=0, dtype=torch.long),
+        (1, 0),
+        value=0,
+    )
+
+    expected_total_len = int(media_cu_seqlens[-1].item())
+    actual_total_len = int(hidden_states.size(1))
+    if expected_total_len != actual_total_len:
+        raise ValueError(
+            f"Selector media length mismatch: expected {expected_total_len}, "
+            f"but got {actual_total_len}. "
+            f"grid_thw={grid_thw.tolist()}, "
+            f"spatial_merge_unit={self.spatial_merge_unit}"
+        )
+    # <<< FIX END
+
     hidden_states_new_list = []
     log_probs_list = []
     keep_indices_list = []
+
     for i in range(num_images_or_videos):
-        cur_logits = logits[:,cu_seqlens[i]//self.spatial_merge_unit:cu_seqlens[i+1]//self.spatial_merge_unit, :]
-        cur_hidden_states = hidden_states[:,cu_seqlens[i]//self.spatial_merge_unit:cu_seqlens[i+1]//self.spatial_merge_unit, :]
+        # >>> FIX START: split by complete image/video item
+        start = int(media_cu_seqlens[i].item())
+        end = int(media_cu_seqlens[i + 1].item())
+
+        cur_logits = logits[:, start:end, :]
+        cur_hidden_states = hidden_states[:, start:end, :]
+        # <<< FIX END
+
         cur_logits_len = cur_logits.size(1)
         k = int(cur_logits_len * self.keep_ratio)
         k = max(1, min(cur_logits_len, k))
+
         if self.training:
             if self.mode == 0:
                 mask, log_probs = gumbel_top_k(cur_logits, k)
-                row_idx = torch.arange(mask.size(0)).unsqueeze(1).repeat(1, k).to(mask.device)
-                col_idx = torch.stack([torch.where(mask[i])[0].sort().values for i in range(mask.size(0))])
+
+                row_idx = torch.arange(
+                    mask.size(0),
+                    device=mask.device,
+                ).unsqueeze(1).repeat(1, k)
+
+                col_idx = torch.stack(
+                    [
+                        torch.where(mask[b])[0].sort().values
+                        for b in range(mask.size(0))
+                    ]
+                )
                 hidden_states_new = cur_hidden_states[row_idx, col_idx]
-                log_probs_list.append(log_probs[0])
+                log_probs_list.append(log_probs)
             elif self.mode == 1:
-                assert cur_logits.size(0) == 1, "Bernoulli sample is NOT avaliable when batch_size > 1."
+                assert cur_logits.size(0) == 1, (
+                    "Bernoulli sample is NOT available when batch_size > 1."
+                )
+
                 mask, log_probs = bernoulli_sample(cur_logits, k)
-                col_idx = torch.where(mask.squeeze(0).squeeze(-1).bool())[0].sort().values
+
+                col_idx = torch.where(
+                    mask.squeeze(0).squeeze(-1).bool()
+                )[0].sort().values
                 hidden_states_new = cur_hidden_states[:, col_idx, :]
-                log_probs_list.append(log_probs[0])
+
+                # >>> FIX START: keep col_idx shape consistent with other modes
+                col_idx = col_idx.unsqueeze(0)
+                # <<< FIX END
+
+                log_probs_list.append(log_probs)
             elif self.mode == 2:
                 mask, log_probs = multinomial_sample(cur_logits, k)
-                row_idx = torch.arange(mask.size(0)).unsqueeze(1).repeat(1, k).to(mask.device)
-                col_idx = torch.stack([torch.where(mask[i])[0].sort().values for i in range(mask.size(0))])
+
+                row_idx = torch.arange(
+                    mask.size(0),
+                    device=mask.device,
+                ).unsqueeze(1).repeat(1, k)
+
+                col_idx = torch.stack(
+                    [
+                        torch.where(mask[b])[0].sort().values
+                        for b in range(mask.size(0))
+                    ]
+                )
+
                 hidden_states_new = cur_hidden_states[row_idx, col_idx]
-                log_probs_list.append(log_probs[0])
+                log_probs_list.append(log_probs)
+            elif self.mode == 3:
+                mask, log_probs = gumbel_top_k_strict(cur_logits, k)
+
+                row_idx = torch.arange(
+                    mask.size(0),
+                    device=mask.device,
+                ).unsqueeze(1).repeat(1, k)
+
+                col_idx = torch.stack(
+                    [
+                        torch.where(mask[b])[0].sort().values
+                        for b in range(mask.size(0))
+                    ]
+                )
+
+                hidden_states_new = cur_hidden_states[row_idx, col_idx]
+                log_probs_list.append(log_probs)
             else:
-                raise NotImplementedError("Mode:3 is not implemented. Please check your config.")
+                raise NotImplementedError(
+                    f"Mode: {self.mode} is not implemented. Please check your config."
+                )
+
         else:
             _, topk_idx = cur_logits.squeeze(-1).topk(k, dim=-1)
-            row_idx = torch.arange(topk_idx.size(0)).unsqueeze(1).repeat(1, k).to(topk_idx.device)
+
+            row_idx = torch.arange(
+                topk_idx.size(0),
+                device=topk_idx.device,
+            ).unsqueeze(1).repeat(1, k)
+
             col_idx = topk_idx.sort(dim=-1).values
             hidden_states_new = cur_hidden_states[row_idx, col_idx]
             log_probs = None
+
         keep_indices_list.append(col_idx.squeeze(0))
         hidden_states_new_list.append(hidden_states_new.squeeze(0))
+
     hidden_states_new = torch.cat(hidden_states_new_list, dim=0)
-    log_probs = torch.stack(log_probs_list, dim=0).unsqueeze(0) if self.training else None
+
+    if self.training:
+        log_probs = torch.stack(log_probs_list, dim=0).squeeze()
+        print(log_probs.shape)
+    else:
+        log_probs = None
+
     if getattr(self, "eval_policy_entropy", False):
-        return logits, num_images_or_videos, cu_seqlens
+        # >>> FIX START: return media_cu_seqlens instead of frame-level cu_seqlens
+        return logits, num_images_or_videos, media_cu_seqlens
+        # <<< FIX END
+
     return hidden_states_new, log_probs, {"keep_indices": keep_indices_list}
-    # ---------------------------add end---------------------------------------------
+
+    # --------------------------- add end ---------------------------
 
 
 

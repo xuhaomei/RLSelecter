@@ -39,6 +39,7 @@ from typing import Optional
 
 @dataclass
 class ModelArguments:
+    selector_mode: str = field(default="linear")
     mode: int = 0
     keep_ratio: float = 0.1
     model_name_or_path: Optional[str] = field(default="Qwen/Qwen2.5-VL-7B-Instruct")
@@ -155,7 +156,7 @@ def train(attn_implementation="flash_attention_2"):
     else:
         raise ValueError("Model not currently supported")
         
-    init_token_selector_qwen(model, model_args.mode, model_args.keep_ratio)
+    init_token_selector_qwen(model, model_args.mode, model_args.keep_ratio, model_args.selector_mode)
     model.config.use_cache = False
 
     if training_args.gradient_checkpointing:

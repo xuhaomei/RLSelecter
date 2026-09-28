@@ -44,6 +44,38 @@ def gumbel_top_k(logits, K):
 
     return actions, log_prob_total
 
+def gumbel_top_k_strict(logits, K, eps=1e-8):
+    # logits: [B, N, 1]
+    logits = logits.squeeze(-1)  # [B, N]
+
+    probs = torch.softmax(logits, dim=-1)  # [B, N]
+
+    # Gumbel noise
+    u = torch.rand_like(probs).clamp_min(eps).clamp_max(1 - eps)
+    gumbel = -torch.log(-torch.log(u))
+
+    scores = torch.log(probs + eps) + gumbel
+
+    # top-k indices, ordered by noisy score
+    _, topk_idx = scores.topk(K, dim=-1)
+
+    # 0/1 mask
+    actions = torch.zeros_like(probs)
+    actions.scatter_(1, topk_idx, 1.0)
+
+    # selected probabilities in sampled order: [B, K]
+    selected_probs = probs.gather(1, topk_idx)
+
+    # remaining mass before each draw
+    # denom_t = 1 - sum_{r<t} p_{i_r}
+    cumulative_selected = selected_probs.cumsum(dim=-1)
+    remaining_mass = 1.0 - cumulative_selected + selected_probs
+
+    log_prob_each = torch.log(selected_probs + eps) - torch.log(remaining_mass + eps)
+    log_prob_total = log_prob_each.sum(dim=-1)
+
+    return actions, log_prob_total
+
 def split_by_mask(input_ids, mask):
     # 去掉 batch 维
     input_ids = input_ids.squeeze(0)

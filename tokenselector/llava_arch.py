@@ -3,13 +3,68 @@ import torch
 from llava.constants import IGNORE_INDEX, IMAGE_TOKEN_INDEX
 from llava.model.llava_arch import unpad_image
 from llava.mm_utils import get_anyres_image_grid_shape
-from .utils import gumbel_top_k, bernoulli_sample, multinomial_sample
+from .utils import gumbel_top_k, bernoulli_sample, multinomial_sample, gumbel_top_k_strict
+
+def _normalize_token_scores(scores, norm_type):
+    if norm_type is None or norm_type == "none":
+        return scores
+    if norm_type == "zscore":
+        mean = scores.mean(dim=1, keepdim=True)
+        std = scores.std(dim=1, keepdim=True).clamp_min(1e-6)
+        return (scores - mean) / std
+    if norm_type == "minmax":
+        score_min = scores.min(dim=1, keepdim=True).values
+        score_max = scores.max(dim=1, keepdim=True).values
+        return (scores - score_min) / (score_max - score_min).clamp_min(1e-6)
+    raise ValueError(f"Unknown attention_score_norm: {norm_type}")
+
+def _align_attention_scores(attention_scores, image_features, attn_weights):
+    if attention_scores.shape[1] == image_features.shape[1]:
+        return attention_scores
+    if attention_scores.shape[1] + 1 == image_features.shape[1]:
+        cls_score = attn_weights[:, :, 0, 0].sum(dim=1, keepdim=True)
+        return torch.cat([cls_score, attention_scores], dim=1)
+    raise ValueError(
+        "Attention score length does not match image feature length: "
+        f"{attention_scores.shape[1]} vs {image_features.shape[1]}"
+    )
+
+def _get_image_features_and_attention_scores(self, images):
+    if not getattr(self, "use_attention_score", False):
+        return self.model.get_vision_tower()(images), None
+
+    vision_tower = self.model.get_vision_tower()
+    with torch.no_grad():
+        image_forward_outs = vision_tower.vision_tower(
+            images.to(device=vision_tower.device, dtype=vision_tower.dtype),
+            output_hidden_states=True,
+            output_attentions=True,
+        )
+        image_features = vision_tower.feature_select(image_forward_outs).to(images.dtype)
+        attention_layer = getattr(self, "attention_layer", -2)
+        attn_weights = image_forward_outs.attentions[attention_layer]
+        attention_scores = attn_weights[:, :, 0, 1:].sum(dim=1).to(image_features.dtype)
+        attention_scores = _align_attention_scores(attention_scores, image_features, attn_weights)
+
+    return image_features, attention_scores.detach()
+
+def _combine_selector_and_attention_scores(self, logits, attention_scores):
+    if attention_scores is None:
+        return logits
+
+    selector_scores = logits.squeeze(-1)
+    norm_type = getattr(self, "attention_score_norm", "zscore")
+    selector_scores = _normalize_token_scores(selector_scores, norm_type)
+    attention_scores = _normalize_token_scores(attention_scores, norm_type)
+    attention_lambda = getattr(self, "attention_lambda", 1.0)
+    return (selector_scores + attention_lambda * attention_scores).unsqueeze(-1)
 
 def encode_images(self, images):
-    image_features = self.model.get_vision_tower()(images)
+    image_features, attention_scores = _get_image_features_and_attention_scores(self, images)
     # image_features = self.model.mm_projector(image_features)
     # print(">>>> We will sample tokens after projector. <<<<")
     logits = self.model.token_selector(image_features)
+    logits = _combine_selector_and_attention_scores(self, logits, attention_scores)
     if self.training:
         if self.mode == 0:
             print(">>>> We will sample tokens with gumbel-top-k. <<<<")
@@ -28,8 +83,14 @@ def encode_images(self, images):
             row_idx = torch.arange(mask.size(0)).unsqueeze(1).repeat(1, self.k).to(image_features.device)
             col_idx = torch.stack([torch.where(mask[i])[0] for i in range(mask.size(0))]).to(image_features.device)
             image_features = image_features[row_idx, col_idx]
+        elif self.mode == 3:
+            print(">>>> We will sample tokens with gumbel-top-k_strict. <<<<")
+            mask, log_probs = gumbel_top_k_strict(logits, self.k)
+            row_idx = torch.arange(mask.size(0)).unsqueeze(1).repeat(1, self.k).to(image_features.device)
+            col_idx = torch.stack([torch.where(mask[i])[0] for i in range(mask.size(0))]).to(image_features.device)
+            image_features = image_features[row_idx, col_idx]
         else:
-            raise NotImplementedError("Mode:3 is not implemented. Please check your config.")
+            raise NotImplementedError(f"Mode:{self.mode} is not implemented. Please check your config.")
     else:
         _, topk_idx = logits.squeeze(-1).topk(self.k, dim=-1)
         mask = torch.zeros_like(logits.squeeze(-1))

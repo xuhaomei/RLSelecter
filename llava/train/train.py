@@ -21,6 +21,7 @@ import json
 import logging
 import pathlib
 from typing import Dict, Optional, Sequence, List
+import random
 
 import torch
 
@@ -57,6 +58,10 @@ IS_TOKENIZER_GREATER_THAN_0_14 = version.parse(tokenizers.__version__) >= versio
 class ModelArguments:
     mode: int = 1
     k: int = 64
+    use_attention_score: bool = False
+    attention_lambda: float = 1.0
+    attention_layer: int = -2
+    attention_score_norm: str = "zscore"
     model_name_or_path: Optional[str] = field(default="facebook/opt-125m")
     version: Optional[str] = field(default="v0")
     freeze_backbone: bool = field(default=False)
@@ -75,6 +80,7 @@ class ModelArguments:
 class DataArguments:
     data_path: str = field(default=None,
                            metadata={"help": "Path to the training data."})
+    data_usage: float = 0.15
     lazy_preprocess: bool = False
     is_multimodal: bool = False
     image_folder: Optional[str] = field(default=None)
@@ -86,6 +92,26 @@ class TrainingArguments(transformers.TrainingArguments):
     alpha_pg_loss: float = 1.0
     lambda_r: float = 0.1
     sample_num: int = 10
+    k_schedule: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Comma-separated selector k values used during training, e.g. "
+                "'128,96,64,32'. If the final value differs from --k, --k is "
+                "appended as the last stage."
+            )
+        },
+    )
+    k_schedule_boundaries: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional comma-separated global-step boundaries for k_schedule. "
+                "For N k values, provide N-1 boundaries, e.g. '100,200,300'. "
+                "If omitted, stages are split evenly over total training steps."
+            )
+        },
+    )
     tokenselector_bin_path: Optional[str] = field(default=None)
     cache_dir: Optional[str] = field(default=None)
     optim: str = field(default="adamw_torch")
@@ -675,7 +701,9 @@ class LazySupervisedDataset(Dataset):
 
         rank0_print("Formatting inputs...Skip in lazy mode")
         self.tokenizer = tokenizer
-        self.list_data_dict = list_data_dict
+        self.list_data_dict = random.sample(
+            list_data_dict, int(len(list_data_dict) * data_args.data_usage)
+        )
         self.data_args = data_args
 
     def __len__(self):
@@ -802,6 +830,24 @@ def train(attn_implementation=None, token_selector=False):
         (ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
     local_rank = training_args.local_rank
+    if model_args.attention_score_norm not in ["zscore", "minmax", "none"]:
+        raise ValueError(
+            "--attention_score_norm must be one of ['zscore', 'minmax', 'none'], "
+            f"got {model_args.attention_score_norm}."
+        )
+    if token_selector and training_args.k_schedule is not None:
+        try:
+            k_schedule = [int(k.strip()) for k in training_args.k_schedule.split(",") if k.strip()]
+        except ValueError as exc:
+            raise ValueError(f"Invalid --k_schedule: {training_args.k_schedule}") from exc
+        if not k_schedule:
+            raise ValueError("--k_schedule must contain at least one integer k value.")
+        if any(k <= 0 for k in k_schedule):
+            raise ValueError(f"--k_schedule must contain positive integers, got: {k_schedule}")
+        if k_schedule[-1] != model_args.k:
+            k_schedule.append(model_args.k)
+            rank0_print(f"Appending final --k={model_args.k} to k_schedule: {k_schedule}")
+        training_args.k_schedule = ",".join(str(k) for k in k_schedule)
     compute_dtype = (torch.float16 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32))
 
     bnb_model_from_pretrained_args = {}
@@ -844,7 +890,15 @@ def train(attn_implementation=None, token_selector=False):
             if token_selector:
                 mode = model_args.mode
                 k = model_args.k
-                init_token_selector(model, mode=mode, k=k)
+                init_token_selector(
+                    model,
+                    mode=mode,
+                    k=k,
+                    use_attention_score=model_args.use_attention_score,
+                    attention_lambda=model_args.attention_lambda,
+                    attention_layer=model_args.attention_layer,
+                    attention_score_norm=model_args.attention_score_norm,
+                )
                 if training_args.tokenselector_bin_path is not None:
                     load_token_selector(model, training_args.tokenselector_bin_path)
     else:
