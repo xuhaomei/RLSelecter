@@ -487,7 +487,6 @@ def qwen25vl_tokenselector_vision_tower_forward(self, hidden_states: torch.Tenso
 
     if self.training:
         log_probs = torch.stack(log_probs_list, dim=0).squeeze()
-        print(log_probs.shape)
     else:
         log_probs = None
 

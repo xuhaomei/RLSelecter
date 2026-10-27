@@ -67,7 +67,7 @@ def encode_images(self, images):
     logits = _combine_selector_and_attention_scores(self, logits, attention_scores)
     if self.training:
         if self.mode == 0:
-            print(">>>> We will sample tokens with gumbel-top-k. <<<<")
+            # print(">>>> We will sample tokens with gumbel-top-k. <<<<")
             mask, log_probs = gumbel_top_k(logits, self.k)
             row_idx = torch.arange(mask.size(0)).unsqueeze(1).repeat(1, self.k).to(image_features.device)
             col_idx = torch.stack([torch.where(mask[i])[0] for i in range(mask.size(0))]).to(image_features.device)
@@ -84,7 +84,7 @@ def encode_images(self, images):
             col_idx = torch.stack([torch.where(mask[i])[0] for i in range(mask.size(0))]).to(image_features.device)
             image_features = image_features[row_idx, col_idx]
         elif self.mode == 3:
-            print(">>>> We will sample tokens with gumbel-top-k_strict. <<<<")
+            # print(">>>> We will sample tokens with gumbel-top-k_strict. <<<<")
             mask, log_probs = gumbel_top_k_strict(logits, self.k)
             row_idx = torch.arange(mask.size(0)).unsqueeze(1).repeat(1, self.k).to(image_features.device)
             col_idx = torch.stack([torch.where(mask[i])[0] for i in range(mask.size(0))]).to(image_features.device)

@@ -68,7 +68,11 @@ def gumbel_top_k_strict(logits, K, eps=1e-8):
 
     # remaining mass before each draw
     # denom_t = 1 - sum_{r<t} p_{i_r}
-    cumulative_selected = selected_probs.cumsum(dim=-1)
+    cumulative_selected = (
+        selected_probs.cpu()
+        .cumsum(dim=-1)
+        .to(selected_probs.device)
+    )
     remaining_mass = 1.0 - cumulative_selected + selected_probs
 
     log_prob_each = torch.log(selected_probs + eps) - torch.log(remaining_mass + eps)
